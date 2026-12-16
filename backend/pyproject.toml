@@ -1,0 +1,53 @@
+[project]
+name = "codeverify"
+version = "1.0.0"
+description = "AI agent that finds bugs in Python repos and proves every fix with a test"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "sse-starlette>=2.1",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "sqlalchemy>=2.0.30",
+    "psycopg[binary]>=3.2",
+    "alembic>=1.13",
+    "arq>=0.26",
+    "redis>=5.0",
+    "litellm>=1.50",
+    "tree-sitter>=0.23",
+    "tree-sitter-python>=0.23",
+    "gitpython>=3.1",
+    "docker>=7.1",
+    "pygithub>=2.3",
+    "ruff>=0.6",
+    "defusedxml>=0.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27", "coverage>=7"]
+
+[project.scripts]
+codeverify = "app.cli:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "I", "UP", "S", "BLE"]
+ignore = ["E501", "S101", "S603", "S607", "S404", "S108", "BLE001", "B008", "UP040"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning:litellm.*"]

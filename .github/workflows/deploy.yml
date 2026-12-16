@@ -1,0 +1,27 @@
+name: Deploy API to VM
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull and restart on the server
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          script: |
+            set -e
+            cd ~/codeverify-agent
+            git pull --ff-only
+            docker build -q -t codeverify-sandbox:latest -f infra/sandbox.Dockerfile infra
+            cd infra && docker compose --env-file ../.env up -d --build
+            docker image prune -f

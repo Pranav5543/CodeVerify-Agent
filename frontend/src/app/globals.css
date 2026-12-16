@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #eef2ef;
+  --color-sheet: #f8faf8;
+  --color-ink: #1b2430;
+  --color-ink-soft: #4a5562;
+  --color-ink-faint: #6f7a85;
+  --color-rule: #c9d2cc;
+  --color-fail: #c2362b;
+  --color-fail-wash: #f6e1de;
+  --color-pass: #1f7a4d;
+  --color-pass-wash: #dcefe3;
+  --color-maybe: #9a6400;
+  --color-maybe-wash: #f5ead2;
+  --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+html {
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  min-height: 100vh;
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--color-pass-wash);
+}
+
+.code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  tab-size: 4;
+  font-variant-ligatures: none;
+}
+
+/* The one orchestrated motion moment: the proof strip flips from fail to pass. */
+@media (prefers-reduced-motion: no-preference) {
+  .proof-flip {
+    animation: proof-in 600ms ease-out 900ms both;
+  }
+}
+
+@keyframes proof-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
