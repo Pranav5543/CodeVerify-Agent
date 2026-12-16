@@ -15,9 +15,9 @@ from __future__ import annotations
 import ast
 import logging
 import re
-from collections.abc import Callable
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
