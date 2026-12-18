@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 from sse_starlette.sse import EventSourceResponse
@@ -31,6 +32,8 @@ setup_logging(settings.log_level, json_logs=settings.env == "prod")
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     if settings.env != "prod":
         init_db()  # prod uses `alembic upgrade head`
+    print("\n  CodeVerify Agent API is running:  http://localhost:8000"
+          "\n  Health: http://localhost:8000/api/health   Docs: http://localhost:8000/docs\n", flush=True)
     yield
 
 
@@ -60,17 +63,69 @@ def _counts(db: Session, scan_ids: list[str]) -> dict[str, dict[str, int]]:
     return out
 
 
+def _issue_number(scan: Scan) -> int | None:
+    issue = (scan.stats or {}).get("issue") or {}
+    if isinstance(issue.get("number"), int):
+        return issue["number"]
+    m = re.search(r"/issues/(\d+)", str(issue.get("url") or ""))
+    return int(m.group(1)) if m else None
+
+
 def _scan_out(scan: Scan, counts: dict[str, int], detail: bool = False) -> S.ScanSummary:
     model = S.ScanDetail if detail else S.ScanSummary
     return model.model_validate({**{c: getattr(scan, c) for c in model.model_fields if hasattr(scan, c)},
-                                 "repo": S.RepoOut.model_validate(scan.repo), "counts": counts})
+                                 "repo": S.RepoOut.model_validate(scan.repo), "counts": counts,
+                                 "issue_number": _issue_number(scan)})
 
 
 # ----------------------------------------------------------------------------------------- health
+_STARTED_AT = datetime.now(UTC)
+
+
+def _db_ok() -> bool:
+    with session_scope() as db:
+        db.execute(select(1))
+    return True
+
+
+async def _health_data() -> dict[str, object]:
+    """Never hangs: the database check gives up after 3 seconds."""
+    try:
+        db_ok = await asyncio.wait_for(asyncio.to_thread(_db_ok), timeout=3)
+    except Exception:
+        db_ok = False
+    return {"status": "ok" if db_ok else "degraded", "service": "CodeVerify Agent API", "version": app.version,
+            "database": "ok" if db_ok else "unreachable", "queue": settings.queue_mode,
+            "sandbox": settings.sandbox_backend,
+            "uptime_seconds": int((datetime.now(UTC) - _STARTED_AT).total_seconds())}
+
+
 @app.get("/api/health")
-def health(db: Session = Depends(get_db)) -> dict[str, str]:
-    db.execute(select(1))
-    return {"status": "ok", "queue": settings.queue_mode, "sandbox": settings.sandbox_backend}
+async def health() -> dict[str, object]:
+    return await _health_data()
+
+
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+async def home() -> str:
+    h = await _health_data()
+    ok = h["status"] == "ok"
+    up = int(h["uptime_seconds"])  # type: ignore[call-overload]
+    uptime = f"{up // 3600}h {up % 3600 // 60}m" if up >= 3600 else f"{up // 60}m {up % 60}s"
+    dot, label = ("#16a34a", "API is running") if ok else ("#d97706", "API is running, database not responding")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>CodeVerify Agent API</title>
+<style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#f6f7f9;
+font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#1f2937}}
+.card{{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:32px 36px;width:min(420px,90vw)}}
+h1{{font-size:20px;margin:0 0 6px}}.st{{display:flex;align-items:center;gap:8px;font-weight:600;margin:14px 0 18px}}
+.dot{{width:10px;height:10px;border-radius:50%;background:{dot}}}
+dl{{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0 0 22px;font-size:14px}}
+dt{{color:#6b7280}}dd{{margin:0}}a{{color:#2563eb;text-decoration:none;font-size:14px;margin-right:16px}}
+a:hover{{text-decoration:underline}}</style></head><body><main class="card">
+<h1>CodeVerify Agent API</h1><div class="st"><span class="dot"></span>{label}</div>
+<dl><dt>Version</dt><dd>{h["version"]}</dd><dt>Database</dt><dd>{h["database"]}</dd>
+<dt>Uptime</dt><dd>{uptime}</dd></dl>
+<a href="/docs">API docs</a><a href="/api/health">Health JSON</a></main></body></html>"""
 
 
 @app.get("/api/stats", response_model=S.GlobalStats)
@@ -103,12 +158,15 @@ def create_scan(body: S.ScanCreate, db: Session = Depends(get_db), x_admin_token
         repo = Repo(url=body.repo_url, owner=owner, name=name)
         db.add(repo)
         db.flush()
-    scan = Scan(repo_id=repo.id, ref=body.ref, mode=body.mode, max_functions=body.max_functions,
+    issue_stats = {"issue": {"url": body.issue_url}} if body.mode == "issue" and body.issue_url else {}
+    max_functions = min(body.max_functions, 5) if issue_stats else body.max_functions
+    scan = Scan(repo_id=repo.id, ref=body.ref, mode=body.mode, max_functions=max_functions,
                 budget_usd=settings.default_budget_usd, token_budget=settings.default_token_budget,
-                target_paths=body.target_paths)
+                target_paths=body.target_paths, stats=issue_stats)
     db.add(scan)
     db.flush()
-    db.add(ScanEvent(scan_id=scan.id, stage="queued", message="Scan queued"))
+    db.add(ScanEvent(scan_id=scan.id, stage="queued",
+                     message=f"Scan queued for issue {body.issue_url}" if issue_stats else "Scan queued"))
     db.commit()
     enqueue("scan_job", scan.id)
     db.refresh(scan)

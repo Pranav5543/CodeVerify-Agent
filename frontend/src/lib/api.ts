@@ -21,6 +21,7 @@ export interface ScanSummary {
   finished_at: string | null;
   error: string | null;
   counts: Partial<Record<FindingStatus, number>>;
+  issue_number?: number | null;
 }
 
 export interface Target { key: string; score: number; reasons: string[] }
@@ -36,6 +37,7 @@ export interface ScanDetail extends ScanSummary {
     targets?: Target[];
     review?: { targets_reviewed: number; findings: Record<string, number>; stopped_reason: string | null };
     duration_s?: number;
+    issue?: { url: string; number?: number; title?: string; state?: string; comments?: number };
   };
   target_paths: string[];
 }

@@ -43,22 +43,7 @@ export function SeverityText({ severity }: { severity: string }) {
   return <span className={`text-sm capitalize ${cls}`}>{severity}</span>;
 }
 
-export function Header() {
-  return (
-    <header className="border-b border-rule bg-sheet">
-      <div className="mx-auto flex max-w-6xl items-center justify-between px-5 py-3">
-        <Link href="/" className="text-[17px] font-bold tracking-tight">
-          CodeVerify Agent
-        </Link>
-        <nav className="flex gap-6 text-sm text-ink-soft">
-          <Link href="/" className="hover:text-ink">Scans</Link>
-          <Link href="/eval" className="hover:text-ink">Accuracy</Link>
-          <a href="https://github.com/Pranav5543/codeverify-agent" className="hover:text-ink">Source</a>
-        </nav>
-      </div>
-    </header>
-  );
-}
+export { Header } from "./header";
 
 export function Section({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
   return (
@@ -72,12 +57,12 @@ export function Section({ title, aside, children }: { title: string; aside?: Rea
   );
 }
 
-export function CodeBlock({ code, label, tone = "neutral" }: { code: string; label?: string; tone?: "neutral" | "fail" | "pass" }) {
+export function CodeBlock({ code, label, tone = "neutral", wrap = false }: { code: string; label?: string; tone?: "neutral" | "fail" | "pass"; wrap?: boolean }) {
   const border = tone === "fail" ? "border-l-fail" : tone === "pass" ? "border-l-pass" : "border-l-rule";
   return (
     <figure className={`overflow-hidden rounded border border-rule border-l-4 ${border} bg-sheet`}>
       {label && <figcaption className="border-b border-rule px-3 py-1.5 text-xs text-ink-soft">{label}</figcaption>}
-      <pre className="code max-h-[460px] overflow-auto p-3 whitespace-pre">{code}</pre>
+      <pre className={`code max-h-[460px] overflow-auto p-3 ${wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"}`}>{code}</pre>
     </figure>
   );
 }

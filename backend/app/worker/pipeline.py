@@ -17,8 +17,11 @@ from typing import Any
 
 from sqlalchemy import select
 
+from app.agent import prompts
 from app.agent.context import TestIndex
+from app.agent.issue import IssueError, fetch_issue, locate_functions, parse_issue_url
 from app.agent.loop import Agent, Baseline, FindingResult
+from app.agent.trace import trace_issue
 from app.core.config import Settings, get_settings
 from app.db.models import AgentStep, EvalRun, Finding, Repo, Scan, ScanEvent, ScanStatus, utcnow
 from app.db.session import session_scope
@@ -27,9 +30,18 @@ from app.indexer.codemap import CodeMap, build_codemap
 from app.indexer.ranker import RankedTarget, rank_functions
 from app.indexer.repo import Inventory, checkout, clone_repo, discover_files, repo_slug
 from app.indexer.static import StaticIssue, run_static
-from app.llm.router import Budget, BudgetExceeded, CallMeta, LLMClient, LLMRouter, LLMUnavailable
+from app.llm.router import (
+    Budget,
+    BudgetExceeded,
+    CallMeta,
+    LLMBadOutput,
+    LLMCancelled,
+    LLMClient,
+    LLMRouter,
+    LLMUnavailable,
+)
 from app.sandbox.base import Sandbox
-from app.sandbox.envsetup import setup_environment
+from app.sandbox.envsetup import install_packages, missing_packages, setup_environment
 from app.sandbox.factory import make_sandbox
 from app.sandbox.testrunner import coverage_lines, run_pytest
 
@@ -76,6 +88,12 @@ def _set_status(scan_id: str, status: ScanStatus, **fields: Any) -> None:
         scan.status = status.value
         for k, v in fields.items():
             setattr(scan, k, v)
+
+
+def _is_cancelled(scan_id: str) -> bool:
+    with session_scope() as db:
+        scan = db.get(Scan, scan_id)
+        return scan is None or scan.status == ScanStatus.cancelled.value
 
 
 def _check_cancelled(scan_id: str) -> None:
@@ -156,6 +174,22 @@ def setup_and_baseline(s: Settings, sb: Sandbox, prep: Prepared, rec: DbRecorder
         return EnvState(False, Baseline(False), None, info)
     t0 = time.monotonic()
     run = run_pytest(sb, None, s.test_timeout_s, coverage=want_coverage)
+    # Test dependencies the repo forgot to declare (or that we could not detect): install what the
+    # import errors name and run again, at most twice.
+    installed: list[str] = []
+    for _ in range(2):
+        if run.parsed and not run.errors:
+            break
+        text = run.exec.tail(20000) + "\n".join(run.errors.values())
+        pkgs = [p for p in missing_packages(text) if p not in installed]
+        if not pkgs or not install_packages(sb, pkgs):
+            break
+        installed += pkgs
+        rec.event("setting_up", f"Installed missing test dependencies: {', '.join(pkgs)}")
+        t0 = time.monotonic()
+        run = run_pytest(sb, None, s.test_timeout_s, coverage=want_coverage)
+    if installed:
+        info["installed_missing"] = installed
     dur = time.monotonic() - t0
     cov = coverage_lines(sb) if want_coverage and run.parsed else None
     info["baseline"] = {**run.summary(), "duration_s": round(dur, 1), "parsed": run.parsed}
@@ -186,6 +220,75 @@ def index_and_rank(prep: Prepared, coverage: dict[str, set[int]] | None, limit: 
         ranked = [r for r in ranked if r.key in only_keys][:limit]
     tests = TestIndex(prep.workspace, [f.path for f in prep.inventory.test_files])
     return Indexed(cm, static, ranked, tests)
+
+
+def pick_issue_targets(prep: Prepared, idx: Indexed, env: EnvState, issue: Any, llm: LLMClient, rec: Any,
+                       limit: int = 3, sb: Sandbox | None = None) -> list[RankedTarget]:
+    """Issue mode: find the functions the issue is about.
+
+    1. Run the issue's own example in the sandbox and record which repository functions executed.
+       If that works, the model picks from the functions that actually ran (named ones are marked).
+    2. Otherwise fall back to functions named in the issue, then to the model picking from the code map.
+    """
+    named = locate_functions(idx.codemap, issue.text(), limit=10)
+    named_reason = {k: r for k, _, r in named}
+    keys: list[str] = []
+    reasons: dict[str, str] = {}
+
+    trace = None
+    if sb is not None and not env.static_only:
+        try:
+            trace = trace_issue(sb, idx.codemap, issue.text())
+        except Exception:  # noqa: BLE001 - locating must never fail the scan
+            log.exception("tracing the issue example failed")
+            trace = None
+    executed = {k: n for k, n in (trace.executed if trace else {}).items()
+                if not idx.codemap.functions[k].file.startswith(("tests/", "test/"))}
+    if trace and trace.ran:
+        rec.event("ranking", f"Ran the issue's example: {len(executed)} repository functions executed"
+                             + (f"; it raised {trace.error.splitlines()[-1][:120]}" if trace.error else ""),
+                  data={"executed": dict(sorted(executed.items(), key=lambda kv: -kv[1])[:40])})
+    if executed:
+        order = sorted(executed, key=lambda k: (k not in named_reason, -executed[k]))[:150]
+        listing = "\n".join(f"{k}  (ran {executed[k]}x" + (f"; {named_reason[k]}" if k in named_reason else "") + ")"
+                             for k in order)
+        try:
+            data, _ = llm.complete_json("fast", prompts.PICK_TRACE_SYSTEM,
+                                        prompts.PICK_TRACE_USER.format(issue=issue.text(3000),
+                                                                       error=(trace.error if trace else None) or "none",
+                                                                       executed=listing), "locate_issue")
+            keys = [k for k in (data.get("keys") or []) if isinstance(k, str) and k in executed][:limit]
+        except (LLMBadOutput, LLMUnavailable):
+            keys = []
+        if not keys:  # model unavailable: named functions that ran, then the most-called ones
+            keys = [k for k in order if k in named_reason][:limit] or order[:limit]
+        for k in keys:
+            reasons[k] = f"ran when reproducing the issue ({executed[k]} calls)" + (
+                f"; {named_reason[k]}" if k in named_reason else "")
+    if not keys:
+        keys = [k for k, _, _ in named][:limit]
+        reasons = dict(named_reason)
+    if not keys:
+        listing = sorted(idx.codemap.functions)[:600]
+        try:
+            data, _ = llm.complete_json("fast", prompts.PICK_SYSTEM,
+                                        prompts.PICK_USER.format(issue=issue.text(3000), keys="\n".join(listing)),
+                                        "locate_issue")
+            keys = [k for k in (data.get("keys") or []) if isinstance(k, str) and k in idx.codemap.functions][:limit]
+            reasons = {k: "picked by the model from the repository's code map" for k in keys}
+        except (LLMBadOutput, LLMUnavailable):
+            keys = []
+    if not keys:
+        return []
+    ranked = rank_functions(idx.codemap, idx.static, compute_churn(prep.clone_dir), env.coverage, limit=10**9)
+    by_key = {r.key: r for r in ranked}
+    out: list[RankedTarget] = []
+    for k in keys:
+        r = by_key.get(k) or RankedTarget(key=k, fn=idx.codemap.functions[k], score=0.0)
+        r.reasons = [reasons.get(k, "named in the issue"), *r.reasons]
+        out.append(r)
+    rec.event("ranking", f"The issue points to: {', '.join(k.split('::')[-1] for k in keys)}")
+    return out
 
 
 def save_finding(scan_id: str, f: FindingResult) -> None:
@@ -228,9 +331,22 @@ def run_scan(scan_id: str, llm_factory: LLMFactory | None = None, settings: Sett
             url, ref, mode = repo.url, scan.ref, scan.mode
             max_fn, token_budget, usd_budget = scan.max_functions, scan.token_budget, scan.budget_usd
             target_paths = list(scan.target_paths or [])
+            issue_url = ((scan.stats or {}).get("issue") or {}).get("url")
         if llm_factory is None and mode != "static_only":
             LLMRouter(s, Budget(token_limit=1)).models("fast")  # fail fast if no provider key is configured
-        _set_status(scan_id, ScanStatus.cloning, started_at=utcnow())
+        issue = None
+        if mode == "issue":
+            issue = parse_issue_url(issue_url or "")
+            if issue is None:
+                raise RuntimeError("Issue scan without a valid issue link")
+            try:
+                fetch_issue(issue)
+            except IssueError as e:
+                raise RuntimeError(str(e)) from e
+            stats["issue"] = {**issue.to_dict(), "comments": len(issue.comments)}
+            rec.event("queued", f"Read issue #{issue.number}: {issue.title}",
+                      data={"issue": issue.to_dict()})
+        _set_status(scan_id, ScanStatus.cloning, started_at=utcnow(), stats=stats)
         rec.event("cloning", f"Cloning {url}" + (f" at {ref}" if ref else ""))
         prep = prepare_repo(s, url, ref, workspace, target_paths)
         inv = prep.inventory
@@ -251,16 +367,14 @@ def run_scan(scan_id: str, llm_factory: LLMFactory | None = None, settings: Sett
         _check_cancelled(scan_id)
 
         _set_status(scan_id, ScanStatus.indexing, stats=stats)
-        idx = index_and_rank(prep, env.coverage, max_fn)
+        if issue is not None:
+            idx = index_and_rank(prep, env.coverage, max_fn, only_keys=set())  # codemap only, targets below
+        else:
+            idx = index_and_rank(prep, env.coverage, max_fn)
         stats["index"] = {"functions": len(idx.codemap.functions), "static_issues": len(idx.static),
                           "static_by_tool": dict(Counter(i.tool for i in idx.static))}
         rec.event("indexing", f"Mapped {len(idx.codemap.functions)} functions; static checkers flagged {len(idx.static)} issues")
         _set_status(scan_id, ScanStatus.ranking, stats=stats)
-        rec.event("ranking", f"Selected the {len(idx.ranked)} riskiest functions for deep review",
-                  data={"targets": [{"key": r.key, "score": r.score, "reasons": r.reasons} for r in idx.ranked]})
-        stats["targets"] = [{"key": r.key, "score": r.score, "reasons": r.reasons} for r in idx.ranked]
-
-        _set_status(scan_id, ScanStatus.reviewing, stats=stats)
         budget = Budget(token_limit=token_budget, usd_limit=usd_budget)
 
         def on_call(purpose: str, meta: CallMeta) -> None:
@@ -271,6 +385,17 @@ def run_scan(scan_id: str, llm_factory: LLMFactory | None = None, settings: Sett
                     sc.cost_usd = round(budget.usd_used, 6)
 
         llm = (llm_factory or default_llm_factory(s))(budget, on_call)
+        if hasattr(llm, "should_stop"):
+            llm.should_stop = lambda: _is_cancelled(scan_id)
+        if issue is not None:
+            idx.ranked = pick_issue_targets(prep, idx, env, issue, llm, rec, limit=max(1, min(max_fn, 5)), sb=sb)
+            if not idx.ranked:
+                raise RuntimeError("Could not find code in this repository that the issue refers to")
+        rec.event("ranking", f"Selected the {len(idx.ranked)} riskiest functions for deep review",
+                  data={"targets": [{"key": r.key, "score": r.score, "reasons": r.reasons} for r in idx.ranked]})
+        stats["targets"] = [{"key": r.key, "score": r.score, "reasons": r.reasons} for r in idx.ranked]
+
+        _set_status(scan_id, ScanStatus.reviewing, stats=stats)
         agent = Agent(s, llm, sb, workspace, idx.codemap, idx.tests, env.baseline, rec, static_only=env.static_only)
         counts: Counter[str] = Counter()
         reviewed = 0
@@ -279,9 +404,19 @@ def run_scan(scan_id: str, llm_factory: LLMFactory | None = None, settings: Sett
             _check_cancelled(scan_id)
             rec.event("reviewing", f"[{i}/{len(idx.ranked)}] Reviewing {target.key}", data={"target": target.key})
             try:
-                for f in agent.run_target(target):
+                if issue is not None:
+                    f = agent.run_issue(target, issue.text(), issue.url)
+                    found = [f] if f else []
+                else:
+                    found = agent.run_target(target)
+                for f in found:
                     save_finding(scan_id, f)
                     counts[f.status] += 1
+                if issue is not None and any(f.status in ("fixed", "unverified") for f in found):
+                    reviewed += 1
+                    break  # the issue is solved: no need to look at other candidates
+            except LLMCancelled:
+                raise ScanCancelled() from None
             except BudgetExceeded as e:
                 stopped = f"budget: {e}"
                 rec.event("reviewing", f"Stopping early: {e}", level="warning")
@@ -290,6 +425,8 @@ def run_scan(scan_id: str, llm_factory: LLMFactory | None = None, settings: Sett
                 stopped = f"llm_unavailable: {e}"
                 rec.event("reviewing", f"Stopping early, no model available: {e}", level="error")
                 break
+            except LLMBadOutput as e:
+                rec.event("reviewing", f"Skipped {target.key}: the models gave no usable answer ({e})", level="warning")
             except Exception as e:  # one bad target must not kill the scan
                 log.exception("target %s failed", target.key)
                 rec.event("reviewing", f"Skipped {target.key}: {type(e).__name__}: {e}", level="warning")

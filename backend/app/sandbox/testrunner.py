@@ -77,6 +77,8 @@ def run_pytest(
              f"--timeout={per_test_timeout}", "-o", "junit_family=xunit1", "--no-header", "-rN",
              # newer pytest + repo's `filterwarnings=error` would turn pytest's own deprecations into errors
              "-W", "ignore::pytest.PytestDeprecationWarning",
+             # one test module that fails to import must not hide the results of all the others
+             "--continue-on-collection-errors",
              *(extra_args or []), *(targets or [])]
     sb.write(f"{RESULT_DIR}/.keep", "")
     res = sb.run(args, timeout=timeout)

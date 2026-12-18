@@ -18,10 +18,14 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
-      <body>
+      <body className="flex min-h-dvh flex-col">
         <Providers>
           <Header />
-          <main className="mx-auto max-w-6xl px-5 pb-24">{children}</main>
+          <main className="mx-auto w-full max-w-[1600px] flex-1 px-5 sm:px-6 md:px-10 lg:px-16 xl:px-24">{children}</main>
+          <footer className="mx-auto flex h-12 w-full max-w-[1600px] items-center justify-between gap-4 px-5 text-xs text-ink-faint sm:px-6 md:px-10 lg:px-16 xl:px-24">
+            <span>Built by Pranav Nuthi</span>
+            <a href="https://github.com/Pranav5543" className="nav-link hover:text-ink">github.com/Pranav5543</a>
+          </footer>
         </Providers>
       </body>
     </html>

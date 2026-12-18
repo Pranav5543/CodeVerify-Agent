@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from textwrap import dedent as textwrap_dedent
 from typing import Any, Protocol
 
 from app.agent import prompts
@@ -29,14 +30,14 @@ from app.core.config import Settings
 from app.indexer.codemap import CodeMap
 from app.indexer.ranker import RankedTarget
 from app.indexer.static import lint_file_errors
-from app.llm.router import BudgetExceeded, CallMeta, LLMClient
+from app.llm.router import BudgetExceeded, CallMeta, LLMBadOutput, LLMClient
 from app.sandbox.base import Sandbox
-from app.sandbox.testrunner import TestRun, run_pytest
+from app.sandbox.testrunner import TestRun, coverage_lines, run_pytest
 
 log = logging.getLogger(__name__)
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-EVIDENCE_TYPES = {"crash", "docstring", "docs", "existing_test", "caller", "language_semantics"}
+EVIDENCE_TYPES = {"crash", "docstring", "docs", "existing_test", "caller", "language_semantics", "issue_report"}
 # tests that fake the platform or external programs check an assumption, not the code
 MOCKS_EXTERNAL = re.compile(
     r"monkeypatch\.setattr\(\s*(subprocess|os|sys|platform|shutil|webbrowser)\b"
@@ -148,6 +149,7 @@ class Agent:
         self._tokens = 0
         self._models: set[str] = set()
         self._project_text: str | None = None
+        self.extra_text = ""  # e.g. the GitHub issue in issue mode: text the proof may legitimately quote
 
     def _in_project(self, literal: str) -> bool:
         """Whether a piece of text appears anywhere in the project's code, tests or docs."""
@@ -163,7 +165,7 @@ class Agent:
                 except OSError:
                     continue
             self._project_text = "\n".join(chunks)
-        return literal in self._project_text
+        return literal in self._project_text or (bool(self.extra_text) and literal in self.extra_text)
 
     # -- bookkeeping ---------------------------------------------------------------------------
     def _llm(self, tier: str, system: str, user: str, purpose: str, target: str, finding_id: str | None) -> dict[str, Any]:
@@ -200,6 +202,26 @@ class Agent:
             results.append(self._handle_issue(target, ctx, issue))
         return results
 
+    def run_issue(self, target: RankedTarget, issue_text: str, issue_url: str) -> FindingResult | None:
+        """Issue mode: the bug comes from a GitHub issue. Returns None if this function is not where it lives."""
+        key = target.key
+        ctx = build_context(self.root, self.cm, key, target.static_issues, self.tests)
+        data = self._llm("strong", prompts.ISSUE_SYSTEM,
+                         prompts.ISSUE_USER.format(issue=issue_text, context=ctx.render()), "read_issue", key, None)
+        if not data.get("relevant"):
+            self.rec.step(key, "review", "the issue is not about this function", {})
+            self._take_usage()
+            return None
+        issue = _clean_issue({**data, "evidence_type": "issue_report", "evidence": issue_url, "testable": True},
+                             target.fn.start_line, target.fn.end_line)
+        if issue is None:
+            self._take_usage()
+            return None
+        issue["evidence"] = f"GitHub issue {issue_url}:\n{issue_text[:3000]}"
+        issue["confidence"] = max(issue["confidence"], 0.6)
+        self.extra_text = issue_text
+        return self._handle_issue(target, ctx, issue)
+
     def _base_result(self, target: RankedTarget, issue: dict[str, Any], fid: str, status: str) -> FindingResult:
         return FindingResult(
             id=fid, file=target.fn.file, symbol=target.fn.qualname, start_line=target.fn.start_line,
@@ -216,7 +238,7 @@ class Agent:
             self._finish(res)
             return res
         try:
-            proof = self._prove(target, ctx, issue, fid)
+            proof, verdict = self._prove_and_judge(target, ctx, issue, fid)
             if proof["outcome"] == "rejected":
                 res.status = "rejected"
                 res.verification = {"proof": proof["log"]}
@@ -230,14 +252,10 @@ class Agent:
             res.proof_test_path = proof["path"]
             res.proof_test_code = proof["code"]
             res.proof_failure_output = proof["failure"]
-            weak = _proof_weakness(proof["code"], proof["failure"], self.cm.function_source(self.root, target.key),
-                                   target.fn.file, issue, self._in_project)
-            if weak:
-                self.rec.step(target.key, "verify", f"proof too weak to count: {weak}", {}, finding_id=fid)
-                res.verification = {"proof": proof["log"], "reason": "weak_proof", "detail": weak}
+            if verdict["verdict"] == "weak_proof":
+                res.verification = {"proof": proof["log"], "reason": "weak_proof", "detail": verdict["reason"]}
                 self._finish(res)
                 return res
-            verdict = self._judge(target, ctx, issue, proof, fid)
             if verdict["verdict"] != "real_bug":
                 res.status = "rejected" if verdict["verdict"] == "intended_behavior" else "suggestion"
                 res.verification = {"proof": proof["log"], "reason": f"judge_{verdict['verdict']}", "detail": verdict["reason"]}
@@ -255,6 +273,9 @@ class Agent:
         except BudgetExceeded:
             self._finish(res)
             raise
+        except LLMBadOutput as e:
+            # keep whatever was already established (e.g. a proven bug whose fix step got a bad answer)
+            res.verification = {**(res.verification or {}), "reason": "model_gave_no_usable_answer", "detail": str(e)[:300]}
         finally:
             self.sb.delete(_proof_rel(self.tests, fid))
         self._finish(res)
@@ -266,30 +287,79 @@ class Agent:
         self.rec.event("reviewing", f"{res.status.upper()}: {res.title}", data={"finding_id": res.id, "file": res.file})
 
     # -- prove ---------------------------------------------------------------------------------
-    def _prove(self, target: RankedTarget, ctx: TargetContext, issue: dict[str, Any], fid: str) -> dict[str, Any]:
+    def _prove_and_judge(self, target: RankedTarget, ctx: TargetContext, issue: dict[str, Any],
+                         fid: str) -> tuple[dict[str, Any], dict[str, str]]:
+        """Prove the bug, then let the skeptic review the proof.
+
+        When the skeptic finds the *test itself* is broken (it fails for a reason unrelated to the bug, e.g. a
+        missing setup step), the agent gets one more try with that review, as a developer would fix their test.
+        A verdict about the bug itself (intended behaviour, invented requirement) is final.
+        """
+        feedback = ""
+        verdict: dict[str, str] = {"verdict": "none", "reason": ""}
+        proof: dict[str, Any] = {"outcome": "none", "log": []}
+        for round_ in range(1 + self.s.proof_review_retries):
+            proof = self._prove(target, ctx, issue, fid, feedback)
+            if proof["outcome"] != "proven":
+                return proof, verdict
+            weak = _proof_weakness(proof["code"], proof["failure"], self.cm.function_source(self.root, target.key),
+                                   target.fn.file, issue, self._in_project)
+            if weak:
+                self.rec.step(target.key, "verify", f"proof too weak to count: {weak}", {}, finding_id=fid)
+                verdict = {"verdict": "weak_proof", "reason": weak}
+            else:
+                verdict = self._judge(target, ctx, issue, proof, fid)
+            if verdict["verdict"] not in ("test_problem", "weak_proof") or round_ == self.s.proof_review_retries:
+                return proof, verdict
+            self.rec.step(target.key, "verify", "rewriting the proof test after the review", {}, finding_id=fid)
+            feedback = "\n\n" + prompts.PROVE_REVIEW_RETRY.format(test_code=proof["code"][:4000],
+                                                                    failure=proof["failure"][-2000:],
+                                                                    review=verdict["reason"][:1500])
+        return proof, verdict
+
+    def _prove(self, target: RankedTarget, ctx: TargetContext, issue: dict[str, Any], fid: str,
+               feedback: str = "") -> dict[str, Any]:
         rel = _proof_rel(self.tests, fid)
         user = prompts.PROVE_USER.format(issue=describe(issue), context=ctx.render(), test_example=ctx.test_example or "(no tests found)",
                                          test_path=rel)
         log_: list[dict[str, Any]] = []
-        followup = ""
+        followup = feedback
         for attempt in range(self.s.max_proof_attempts):
             data = self._llm("strong", prompts.PROVE_SYSTEM, user + followup, "prove", target.key, fid)
             if data.get("not_testable"):
-                log_.append({"attempt": attempt, "outcome": "not_testable", "reason": str(data.get("why_it_fails_now", ""))[:500]})
+                why = str(data.get("why_it_fails_now", ""))[:500]
+                log_.append({"attempt": attempt, "outcome": "not_testable", "reason": why})
+                self.rec.step(target.key, "verify", f"model says this cannot be tested: {why[:200]}", {}, finding_id=fid)
                 return {"outcome": "not_testable", "log": log_}
             if data.get("not_a_bug"):
-                log_.append({"attempt": attempt, "outcome": "model_withdrew", "reason": str(data.get("why_it_fails_now", ""))[:500]})
+                why = str(data.get("why_it_fails_now", ""))[:500]
+                log_.append({"attempt": attempt, "outcome": "model_withdrew", "reason": why})
+                self.rec.step(target.key, "verify", f"model withdrew the bug: {why[:200]}", {}, finding_id=fid)
                 return {"outcome": "rejected", "log": log_}
             code = str(data.get("test_code", ""))
-            problem = _lint_test(code, target)
+            problem = _lint_test(code, target, self.cm, runtime_check=True)
             if problem:
                 log_.append({"attempt": attempt, "outcome": "invalid_test", "reason": problem})
+                self.rec.step(target.key, "verify", f"proof test #{attempt + 1} rejected before running: {problem}",
+                              {"test_code": code[:3000]}, finding_id=fid)
                 followup = "\n\n" + prompts.PROVE_RETRY.format(outcome="invalid test: " + problem, output="")
                 continue
+            indirect = not _references(code, _target_names(target))
             self.sb.write(rel, code)
             t0 = time.monotonic()
-            runs = [run_pytest(self.sb, [rel], self.s.proof_test_timeout_s) for _ in range(2)]
+            runs = [run_pytest(self.sb, [rel], self.s.proof_test_timeout_s, coverage=indirect and i == 0)
+                    for i in range(2)]
             outcome, detail = _classify_proof(runs, target.fn.file)
+            if indirect and outcome == "proven":
+                ran = _target_ran(coverage_lines(self.sb), target,
+                                  _body_start(self.cm.function_source(self.root, target.key), target.fn.start_line))
+                reachable_by_name = _references(code, _neighbour_names(self.cm, target))
+                if ran is False or (ran is None and not reachable_by_name):
+                    outcome = "missed_target"
+                    detail = (f"the test failed, but {target.fn.qualname} "
+                              + ("never ran during it" if ran is False else "could not be shown to run during it")
+                              + f", so the failure may come from somewhere else. Call code that reaches "
+                              f"{target.fn.qualname}.\n\n" + detail)
             self.rec.step(target.key, "verify", f"proof test run #{attempt + 1}: {outcome}",
                           {"runs": [r.summary() for r in runs], "output": detail[-1500:]}, finding_id=fid,
                           duration_ms=int((time.monotonic() - t0) * 1000))
@@ -399,21 +469,76 @@ def _proof_rel(tests: TestIndex, fid: str) -> str:
     return f"{tests.test_dir()}/test_pp_{fid[:10]}.py"
 
 
-def _lint_test(code: str, target: RankedTarget) -> str | None:
+def _references(code: str, names: set[str]) -> bool:
+    return any(re.search(rf"\b{re.escape(n)}\b", code) for n in names if n and n != "<locals>")
+
+
+def _target_names(target: RankedTarget) -> set[str]:
+    return {target.fn.name, *target.fn.qualname.split(".")}
+
+
+def _neighbour_names(cm: CodeMap | None, target: RankedTarget) -> set[str]:
+    """Public names that lead to the target: the module itself and the public functions/classes of its file."""
+    file = target.fn.file
+    stem = Path(file).stem
+    names = {stem} if stem != "__init__" else {Path(file).parent.name}
+    if cm is not None:
+        for fn in cm.functions.values():
+            if fn.file == file:
+                top = fn.qualname.split(".")[0]
+                if not top.startswith("_") and top != "<locals>":
+                    names.add(top)
+    return names
+
+
+def _lint_test(code: str, target: RankedTarget, cm: CodeMap | None = None, runtime_check: bool = False) -> str | None:
     if not code.strip():
         return "empty test"
     if "def test" not in code:
         return "no test function defined"
     if TRIVIAL_ASSERT.search(code):
         return "uses an assertion that can never pass"
-    names = {target.fn.name, *target.fn.qualname.split(".")}
-    if not any(re.search(rf"\b{re.escape(n)}\b", code) for n in names if n and n != "<locals>"):
-        return f"test never references {target.fn.qualname}"
+    # Bugs are usually reached through public API that may live in another file (Validator -> format
+    # checker, Executor -> evaluate_call). With a run-time check, any entry point is fine: the test must then
+    # show that the target's body really executed. Without one, fall back to a name-based guess.
+    if not runtime_check and not _references(code, _target_names(target)) \
+            and not _references(code, _neighbour_names(cm, target)):
+        return f"test never references {target.fn.qualname} or the code that calls it"
     try:
         compile(code, "test", "exec")
     except SyntaxError as e:
         return f"syntax error: {e}"
     return None
+
+
+def _body_start(fn_source: str, start_line: int) -> int:
+    """First line of the function's body. The ``def`` line, decorators and default values run at import time,
+    so only body lines show that the function was actually called."""
+    try:
+        tree = ast.parse(textwrap_dedent(fn_source))
+    except SyntaxError:
+        return start_line + 1
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)), None)
+    if fn is None or not fn.body:
+        return start_line + 1
+    body = fn.body
+    if len(body) > 1 and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant):
+        body = body[1:]  # skip the docstring
+    return start_line + body[0].lineno - 1
+
+
+def _target_ran(cov: dict[str, set[int]] | None, target: RankedTarget, body_start: int | None = None) -> bool | None:
+    """Did a line of the target function's body execute? None = coverage unavailable, so it cannot be checked."""
+    if not cov:
+        return None
+    first = body_start if body_start is not None else target.fn.start_line + 1
+    file = target.fn.file
+    tail = file.split("src/", 1)[1] if file.startswith("src/") else file
+    lines = cov.get(file)
+    if lines is None:  # installed copy (site-packages/pkg/mod.py)
+        hits = [v for k, v in cov.items() if k.endswith("/" + tail) or k == tail]
+        lines = hits[0] if hits else set()
+    return any(first <= n <= target.fn.end_line for n in lines)
 
 
 def invented_literals(test_code: str) -> list[str]:

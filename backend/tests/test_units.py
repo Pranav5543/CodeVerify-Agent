@@ -158,7 +158,7 @@ def test_lint_test_rejects_trivial_tests() -> None:
     fn = FunctionInfo("pkg/calc.py", "average", "average", 1, 5, [], [], [], 1, 5, False, False, False, 0, 0, 0, 0, 0)
     t = RankedTarget("pkg/calc.py::average", fn, 1.0)
     assert _lint_test("def test_x():\n    assert False\n", t)
-    assert _lint_test("def test_x():\n    assert 1 == 2\n", t) == "test never references average"
+    assert _lint_test("def test_x():\n    assert 1 == 2\n", t) == "test never references average or the code that calls it"
     assert _lint_test("from pkg.calc import average\ndef test_x():\n    assert average([]) == 0\n", t) is None
 
 
@@ -256,3 +256,212 @@ class Option(Parameter):
     text = class_contract(src, "Option", {"envvar", "show_envvar"})
     assert "sequence of strings" in text and "envvar: str | list[str] | None" in text
     assert "show_envvar" in text and "unrelated" not in text
+
+
+# ---------------------------------------------------------------- issue mode
+def test_issue_url_parsing_and_scan_request() -> None:
+    from app.agent.issue import parse_issue_url
+    from app.api.schemas import ScanCreate
+
+    info = parse_issue_url("https://github.com/astanin/python-tabulate/issues/434#issuecomment-1")
+    assert info and (info.owner, info.repo, info.number) == ("astanin", "python-tabulate", 434)
+    assert parse_issue_url("https://github.com/astanin/python-tabulate") is None
+    assert parse_issue_url("https://github.com/a/b/pull/3") is None
+    req = ScanCreate(repo_url="https://github.com/astanin/python-tabulate/issues/434", max_functions=20)
+    assert (req.repo_url, req.mode, req.issue_url) == (
+        "https://github.com/astanin/python-tabulate", "issue", "https://github.com/astanin/python-tabulate/issues/434")
+    assert ScanCreate(repo_url="https://github.com/pallets/click").mode == "full"
+
+
+def test_locate_functions_prefers_named_code(tmp_path) -> None:
+    from app.agent.issue import IssueInfo, locate_functions
+    from app.indexer.codemap import build_codemap
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "fmt.py").write_text(
+        "def naturalsize(value, format='%.1f'):\n    return str(value)\n\n"
+        "def format_value(v):\n    return v\n\n"
+        "def _helper(x):\n    return x\n")
+    cm = build_codemap(tmp_path, ["pkg/fmt.py"])
+    issue = IssueInfo(url="u", owner="o", repo="r", number=1, title="naturalsize returns 0 PB",
+                      body="```python\nnaturalsize(10**15 - 1, format='%d')\n```\nThe value is wrong.")
+    found = locate_functions(cm, issue.text())
+    assert found[0][0] == "pkg/fmt.py::naturalsize"
+    assert all("format_value" not in k for k, _, _ in found)  # plain words in prose do not match
+
+
+def test_issue_text_marks_maintainers() -> None:
+    from app.agent.issue import IssueInfo
+
+    issue = IssueInfo(url="u", owner="o", repo="r", number=2, title="t", body="b",
+                      comments=[{"role": "OWNER", "body": "this is intended"}, {"role": "NONE", "body": "+1"}])
+    text = issue.text()
+    assert "comment by a MAINTAINER" in text and "comment by a user" in text
+
+
+def test_env_setup_pretends_a_version_for_scm_projects() -> None:
+    from pathlib import Path
+
+    from app.sandbox.base import ExecResult
+    from app.sandbox.envsetup import setup_environment
+
+    scripts: list[str] = []
+
+    class SB:
+        workdir, VENV, python = "/w", ".pp-venv", "/w/.pp-venv/bin/python"
+
+        def run(self, cmd, timeout=0, network=False):
+            scripts.append(cmd[-1])
+            return ExecResult(0, "ok", "", 0.1, False)
+
+    setup_environment(SB(), Path("/nonexistent"), 10)
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION" in scripts[0]
+
+
+def test_router_bad_answers_skip_instead_of_stopping(monkeypatch, tmp_path) -> None:
+    import types
+
+    import litellm
+
+    from app.core.config import Settings
+    from app.llm.router import Budget, LLMBadOutput, LLMRouter
+
+    monkeypatch.setenv("GROQ_API_KEY", "x")
+    s = Settings(data_dir=tmp_path, llm_fast_models=["groq/a", "groq/b"], llm_strong_models=["groq/a"],
+                 llm_cache=False, llm_max_retries=3)
+    calls: list[str] = []
+
+    def fake_completion(**kw):
+        calls.append(kw["model"])
+        msg = types.SimpleNamespace(content="not json at all")
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], usage=None)
+
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    router = LLMRouter(s, Budget(token_limit=10**6))
+    with pytest.raises(LLMBadOutput):
+        router.complete_json("fast", "sys", "user", "review")
+    assert calls == ["groq/a", "groq/a", "groq/b", "groq/b"]  # two tries per model, then give up on the step
+
+
+def test_router_wait_stops_when_cancelled(tmp_path) -> None:
+    import time
+
+    from app.core.config import Settings
+    from app.llm.router import Budget, LLMCancelled, LLMRouter
+
+    router = LLMRouter(Settings(data_dir=tmp_path, llm_cache=False), Budget(token_limit=1))
+    router.should_stop = lambda: True
+    t0 = time.monotonic()
+    with pytest.raises(LLMCancelled):
+        router._sleep(90)
+    assert time.monotonic() - t0 < 1
+
+
+# ------------------------------------------------------------------ issue locator: trace + links
+def test_extract_snippets_handles_fences_doctest_and_output() -> None:
+    from app.agent.trace import extract_snippets
+
+    text = (
+        "```python\nimport m\nm.f(1)\n```\n"
+        "```text\nm.f(1) -> 2\n```\n"
+        "```\n>>> from m import g\n>>> g('x')\n'y'\n```\n"
+        "```python\nthis is not python (\n```\n"
+    )
+    assert extract_snippets(text) == ["import m\nm.f(1)", "from m import g\ng('x')"]
+
+
+def test_map_calls_uses_qualname_then_innermost_line_range() -> None:
+    from app.agent.trace import _map_calls
+    from app.indexer.codemap import CodeMap, parse_module
+
+    src = "def outer():\n    def inner():\n        return 1\n    return inner()\n\nclass A:\n    def m(self):\n        return 2\n"
+    mod = parse_module("src/pkg/mod.py", src)
+    cm = CodeMap({mod.file: mod}, {f.key: f for f in mod.functions}, {})
+    calls = [["pkg/mod.py", 7, "A.m", 3],  # installed copy maps back to src/pkg/mod.py
+             ["src/pkg/mod.py", 3, "outer.<locals>.inner.<locals>.<lambda>", 1],
+             ["src/pkg/mod.py", 1, "<module>", 1]]
+    got = _map_calls(cm, calls)
+    assert got == {"src/pkg/mod.py::A.m": 3, "src/pkg/mod.py::outer.inner": 1} or \
+        got == {"src/pkg/mod.py::A.m": 3, "src/pkg/mod.py::outer.<locals>.inner": 1}
+
+
+def test_issue_links_and_generic_names() -> None:
+    from app.agent.issue import linked_lines, locate_functions
+    from app.indexer.codemap import CodeMap, parse_module
+
+    text = ("Current `main` breaks. See [parser](https://github.com/o/r/blob/abc123/lib/parser.py#L4-L5) "
+            "and `get()`.")
+    assert linked_lines(text) == [("lib/parser.py", 4, 5)]
+    mod = parse_module("lib/parser.py", "def main():\n    pass\n\ndef parse(x):\n    return x\n\ndef get():\n    pass\n")
+    cm = CodeMap({mod.file: mod}, {f.key: f for f in mod.functions}, {})
+    keys = [k for k, _, _ in locate_functions(cm, text)]
+    assert keys[0] == "lib/parser.py::parse"  # the linked lines win
+    assert "lib/parser.py::get" in keys
+    assert keys.index("lib/parser.py::main") > keys.index("lib/parser.py::get")  # "`main`" is a branch here
+
+
+def test_test_extras_from_dotted_toml_keys(tmp_path) -> None:
+    from app.sandbox.envsetup import detect_strategy
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\noptional-dependencies.tests = ["freezegun"]\n'
+        'optional-dependencies.docs = ["mkdocs"]\n\n[dependency-groups]\ntest = ["pytest"]\n')
+    steps = detect_strategy(tmp_path)
+    assert steps[0] == "pip install -e . || pip install ."
+    assert steps[1].startswith("pip install freezegun ||")
+    assert "mkdocs" not in " ".join(steps)  # not a test extra
+    assert any("--group test" in st for st in steps)
+
+
+def test_test_requirements_skip_everything_extras_and_heavy_frameworks(tmp_path) -> None:
+    from app.sandbox.envsetup import _test_requirements
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "My_Pkg"\n[project.optional-dependencies]\n'
+        'test = ["pytest>=8", "my-pkg[all]", "my-pkg[testing-extra]", "torch>=2", "pandas; python_version>\'3.9\'"]\n'
+        'testing-extra = ["responses"]\n'
+        'all = ["transformers", "gradio"]\n'
+        'dev = ["my_pkg[quality,test]", "sqlalchemy"]\n'
+        'quality = ["ruff"]\n')
+    reqs, groups, skipped = _test_requirements(tmp_path / "pyproject.toml")
+    assert reqs == ["pytest>=8", "pandas; python_version>'3.9'", "sqlalchemy", "responses"]
+    assert skipped == ["torch"]
+    assert groups == []
+
+
+def test_missing_packages_from_import_errors() -> None:
+    from app.sandbox.envsetup import missing_packages
+
+    out = ("E   ModuleNotFoundError: No module named 'pytest_lazy_fixtures'\n"
+           "E   ModuleNotFoundError: No module named 'yaml'\n"
+           "E   ModuleNotFoundError: No module named 'freezegun.api'\n"
+           "E   ModuleNotFoundError: No module named '_private'\n")
+    assert missing_packages(out) == ["pytest-lazy-fixtures", "pyyaml", "freezegun"]
+    assert missing_packages("No module named 'torch'\nNo module named 'cv2'") == []  # too heavy to auto-install
+
+
+def test_lint_accepts_tests_that_reach_an_internal_helper_through_its_module() -> None:
+    from app.agent.loop import _target_ran
+    from app.indexer.codemap import CodeMap, parse_module
+    from app.indexer.ranker import RankedTarget
+
+    src = ("class Executor:\n    def __call__(self, code):\n        return _evaluate_call(code)\n\n"
+           "def _evaluate_call(code):\n    return code\n")
+    mod = parse_module("src/pkg/executor.py", src)
+    cm = CodeMap({mod.file: mod}, {f.key: f for f in mod.functions}, {})
+    t = RankedTarget("src/pkg/executor.py::_evaluate_call", cm.functions["src/pkg/executor.py::_evaluate_call"], 1.0)
+    via_public = "from pkg.executor import Executor\ndef test_x():\n    assert Executor()('a') == 'b'\n"
+    assert _lint_test(via_public, t, cm) is None
+    assert _lint_test(via_public, t) is None  # module name alone is enough too
+    unrelated = "import json\ndef test_x():\n    assert json.dumps(1) == '2'\n"
+    assert _lint_test(unrelated, t, cm) == "test never references _evaluate_call or the code that calls it"
+    # with a run-time check any entry point is accepted (e.g. a validator class in another module)
+    assert _lint_test(unrelated, t, cm, runtime_check=True) is None
+    # at run time the helper must really execute (lines 5-6); installed copies are matched by path tail
+    assert _target_ran({"src/pkg/executor.py": {2, 3, 6}}, t) is True
+    assert _target_ran({"src/pkg/executor.py": {1, 2, 3, 5}}, t) is False  # only the def line ran (import)
+    assert _target_ran({".pp-venv/lib/python3.12/site-packages/pkg/executor.py": {6}}, t) is True
+    from app.agent.loop import _body_start
+    doc = '    def m(self,\n          x=1):\n        """Doc."""\n        return x\n'
+    assert _body_start(doc, 10) == 13  # after the multi-line signature and the docstring
+    assert _target_ran(None, t) is None

@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     max_issues_per_function: int = 2
     max_fix_attempts: int = 3
     max_proof_attempts: int = 2
+    proof_review_retries: int = 1  # rewrite the proof once when the skeptic says the test itself is broken
     flaky_reruns: int = 3
     public_scans_per_day: int = 20
 

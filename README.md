@@ -28,6 +28,14 @@ flowchart LR
 At each step, weak findings are filtered out. A bug is never shown as **Fixed** unless a test
 backs it up.
 
+### Fix a specific GitHub issue
+
+Paste an **issue link** instead of a repo link (for example
+`https://github.com/owner/repo/issues/123`). The agent reads the issue and its comments, finds the
+functions it names, writes a test that reproduces the reported bug, then fixes it and verifies the fix
+the same way: the test passes 3 out of 3 times and the repo's own tests still pass. If it cannot
+reproduce the bug, it says so instead of guessing.
+
 ### What each result means
 
 | Status               | Meaning                                                                             |

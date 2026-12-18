@@ -39,8 +39,8 @@ export default function EvalPage() {
   return (
     <>
       <div className="pt-10">
-        <h1 className="text-3xl font-bold tracking-tight">How accurate is it?</h1>
-        <p className="mt-3 max-w-[68ch] text-[15px] text-ink-soft">
+        <h1 className="text-2xl font-bold tracking-tight md:text-[28px]">How accurate is it?</h1>
+        <p className="mt-3 max-w-[68ch] text-[14.5px] leading-relaxed text-ink-soft">
           We replay real bugs that maintainers fixed in popular repositories, starting from the code just before the fix.
           The agent never sees the maintainers&apos; tests. Its patch only counts as correct if those hidden tests pass.
           Only bugs fixed after the model&apos;s training data are used, so it can&apos;t just remember the answer.
@@ -49,7 +49,7 @@ export default function EvalPage() {
 
       {runs.isLoading && <Loading what="evaluation runs" />}
       {runs.isError && <ErrorNote message={runs.error.message} />}
-      {runs.data?.length === 0 && <p className="mt-8 text-sm text-ink-soft">No evaluation has been run yet.</p>}
+      {runs.data?.length === 0 && <EmptyEval />}
 
       {!!runs.data?.length && (
         <label className="mt-6 flex items-center gap-3 text-sm">
@@ -150,5 +150,35 @@ export default function EvalPage() {
         </>
       )}
     </>
+  );
+}
+
+const METHOD = [
+  { t: "Replay a real bug", d: "Take a bug that maintainers fixed in a popular repo, and check out the code just before their fix." },
+  { t: "Agent works blind", d: "The agent finds, proves and fixes the bug without ever seeing the maintainers' tests." },
+  { t: "Hidden tests judge", d: "The patch counts as correct only if the maintainers' own tests pass on it." },
+];
+
+function EmptyEval() {
+  return (
+    <div className="mt-8 space-y-6">
+      <ol className="grid gap-3 md:grid-cols-3">
+        {METHOD.map((m, i) => (
+          <li key={m.t} className="fade-up relative rounded-xl border border-rule bg-sheet px-5 py-4" style={{ animationDelay: `${i * 90}ms` }}>
+            <span className="grid size-7 place-items-center rounded-full bg-ink text-xs font-semibold text-white">{i + 1}</span>
+            <h3 className="mt-3 text-[15px] font-semibold">{m.t}</h3>
+            <p className="mt-1 text-[13px] leading-relaxed text-ink-soft">{m.d}</p>
+            {i < METHOD.length - 1 && <span aria-hidden className="absolute top-1/2 -right-3 z-10 hidden -translate-y-1/2 text-ink-faint md:block">→</span>}
+          </li>
+        ))}
+      </ol>
+      <div className="flex flex-col gap-4 rounded-xl border border-dashed border-rule px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h3 className="text-[15px] font-semibold">No evaluation run yet</h3>
+          <p className="mt-1 text-[13px] text-ink-soft">Results appear here after the first run, with how many bugs were truly fixed and where the agent missed.</p>
+        </div>
+        <Link href="/" className="shrink-0 rounded-md bg-ink px-4 py-2 text-[13px] font-semibold text-sheet transition hover:bg-ink-soft">See recent scans →</Link>
+      </div>
+    </div>
   );
 }

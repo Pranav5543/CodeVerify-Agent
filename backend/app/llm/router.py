@@ -37,7 +37,15 @@ class BudgetExceeded(Exception):
 
 
 class LLMUnavailable(Exception):
-    pass
+    """Every model is rate-limited or unusable: stop the scan."""
+
+
+class LLMBadOutput(Exception):
+    """Models answered, but not with usable JSON: skip this step, the scan can go on."""
+
+
+class LLMCancelled(Exception):
+    """The scan was cancelled while waiting on a provider."""
 
 
 @dataclass
@@ -138,6 +146,18 @@ class LLMRouter:
         self.budget = budget
         self.on_call = on_call
         self.cache = _Cache(settings.cache_dir / "llm_cache.sqlite") if settings.llm_cache else None
+        self.should_stop: Callable[[], bool] | None = None  # set by the pipeline so Cancel works mid-wait
+
+    def _sleep(self, seconds: float) -> None:
+        """Sleep in short steps so a cancelled scan stops within ~2 seconds, even during long waits."""
+        end = time.monotonic() + seconds
+        while True:
+            if self.should_stop and self.should_stop():
+                raise LLMCancelled("scan cancelled")
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(2.0, left))
 
     def models(self, tier: Tier) -> list[str]:
         ordered = self.s.llm_fast_models if tier == "fast" else self.s.llm_strong_models
@@ -158,6 +178,7 @@ class LLMRouter:
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         attempts: list[str] = []
         last_err: Exception | None = None
+        bad_output = False  # at least one model answered, just not usefully
         for model in self.models(tier):
             key = hashlib.sha256(json.dumps([model, messages, self.s.llm_temperature]).encode()).hexdigest()
             if self.cache and (hit := self.cache.get(key)):
@@ -191,21 +212,30 @@ class LLMRouter:
                         data = parse_json_response(text)
                     except ValueError as e:
                         last_err = e
+                        bad_output = True
                         messages = [*messages, {"role": "assistant", "content": text[:4000]},
                                     {"role": "user", "content": "That was not valid JSON. Reply with ONLY the JSON object."}]
                         if self.on_call:
                             self.on_call(purpose + ":invalid_json", meta)
+                        if attempt >= 1:
+                            break  # two bad answers from this model: try the next one
                         continue
                     if self.cache:
                         self.cache.put(key, json.dumps(data))
                     if self.on_call:
                         self.on_call(purpose, meta)
                     return data, meta
-                except BudgetExceeded:
+                except (BudgetExceeded, LLMCancelled):
                     raise
                 except Exception as e:  # provider errors: rate limit, timeout, auth, bad model id...
                     last_err = e
                     name = type(e).__name__
+                    if name == "BadRequestError" and "tool" in str(e).lower():
+                        # the model tried to call a tool instead of answering: a bad answer, not a bad model
+                        bad_output = True
+                        if attempt < 1:
+                            continue
+                        break
                     if name in ("AuthenticationError", "NotFoundError", "BadRequestError", "PermissionDeniedError"):
                         log.warning("model %s unusable (%s): %s", model, name, str(e)[:200])
                         break  # next model
@@ -216,7 +246,9 @@ class LLMRouter:
                             self._cooldown[model] = time.time() + wait
                             break
                         log.info("rate limited on %s, waiting %.0fs", model, wait)
-                        time.sleep(wait)
+                        self._sleep(wait)
                         continue
-                    time.sleep(min(2**attempt * 2, 20))
+                    self._sleep(min(2**attempt * 2, 20))
+        if bad_output:
+            raise LLMBadOutput(f"no usable answer for {purpose}: {last_err}")
         raise LLMUnavailable(f"all models failed for {purpose}: {last_err}")

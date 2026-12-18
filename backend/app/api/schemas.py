@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.agent.issue import parse_issue_url
 from app.indexer.repo import RepoError, parse_github_url
 
 
@@ -14,8 +15,20 @@ class ScanCreate(BaseModel):
     repo_url: str = Field(..., examples=["https://github.com/pallets/click"])
     ref: str | None = Field(None, max_length=200, pattern=r"^[A-Za-z0-9._/\-]+$")
     max_functions: int = Field(25, ge=1, le=300)
-    mode: Literal["full", "static_only"] = "full"
+    mode: Literal["full", "static_only", "issue"] = "full"
     target_paths: list[str] = Field(default_factory=list, max_length=20)
+    issue_url: str | None = None  # set automatically when repo_url is an issue link
+
+    @model_validator(mode="before")
+    @classmethod
+    def _issue_link(cls, data: Any) -> Any:
+        """An issue link in repo_url switches the scan to issue mode on that repo."""
+        if isinstance(data, dict):
+            link = str(data.get("issue_url") or data.get("repo_url") or "").strip()
+            info = parse_issue_url(link)
+            if info is not None:
+                data = {**data, "repo_url": info.repo_url, "issue_url": info.url, "mode": "issue"}
+        return data
 
     @field_validator("repo_url")
     @classmethod
@@ -70,6 +83,7 @@ class ScanSummary(Orm):
     finished_at: UTCDatetime | None
     error: str | None
     counts: dict[str, int] = Field(default_factory=dict)
+    issue_number: int | None = None  # set for scans started from a GitHub issue link
 
 
 class ScanDetail(ScanSummary):
