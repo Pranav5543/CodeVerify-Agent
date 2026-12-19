@@ -46,6 +46,40 @@ reproduce the bug, it says so instead of guessing.
 | **Suggestion** | Possible issue that couldn't be proven with a reliable test                         |
 | **Rejected**   | The skeptic judge found the code is working as intended                             |
 
+### Results so far
+
+Every fix below was checked again by hand after the agent finished: the repo's own test suite was re-run, and the
+fixed function was tested with thousands of extra inputs.
+
+**Real open-source issues: 4 of 8 fixed**
+
+| Issue | Result |
+| ----- | ------ |
+| [python-humanize/humanize #566](https://github.com/python-humanize/humanize/issues/566) | **Fixed** (the issue did not say how to fix it) |
+| [python-jsonschema/jsonschema #1610](https://github.com/python-jsonschema/jsonschema/issues/1610) | **Fixed** |
+| [python-jsonschema/jsonschema #1589](https://github.com/python-jsonschema/jsonschema/issues/1589) | **Fixed** |
+| [huggingface/smolagents #3515](https://github.com/huggingface/smolagents/issues/3515) | **Fixed** |
+| [mahmoud/boltons #750](https://github.com/mahmoud/boltons/issues/750) | Not fixed: the patch broke other cases, so it doesn't count |
+| [prettytable/prettytable #541](https://github.com/prettytable/prettytable/issues/541) | Not fixed: the judge decided it was a design choice, not a bug |
+| [arrow-py/arrow #1430](https://github.com/arrow-py/arrow/issues/1430) | Not fixed |
+| [huggingface/smolagents #3514](https://github.com/huggingface/smolagents/issues/3514) | Not fixed |
+
+For three of the four fixed issues, the issue text already hinted at the fix.
+
+**Planted bugs: 5 of 9 fixed.** Three small test repos with known bugs
+([invoicekit](https://github.com/Pranav5543/invoicekit), [timewindow](https://github.com/Pranav5543/timewindow),
+[textparse](https://github.com/Pranav5543/textparse)). All 3 textparse bugs and 2 of 3 invoicekit bugs were fixed and
+verified.
+
+### What you see in the dashboard
+
+- **Home:** paste a repo or issue link and press **Start scan**. A live tracker shows each stage (Clone, Tests, Map,
+  Locate, Prove, Fix) right under the input. Scroll down for the results so far and recent scans.
+- **Scan report:** the stages, repo stats, and one card per finding.
+- **Finding page:** what goes wrong (input, expected, actual), why it happens, the 4 verification checks, the proof
+  test, the fix as a diff, and every step the agent took.
+- **Accuracy:** how the agent is measured on real bugs.
+
 ---
 
 ## Architecture
@@ -67,6 +101,27 @@ the database on Neon. The whole setup costs ₹0.
 ---
 
 ## Run it locally (Windows with WSL, Linux or macOS)
+
+### Quick start: the exact commands used on Windows
+
+Already set up? These two windows are all you need. The backend runs in **WSL**, the dashboard in **PowerShell**.
+
+**Window 1, backend:** open PowerShell, type `wsl`, then run:
+
+```bash
+cd /mnt/c/Users/nuthi/OneDrive/Desktop/proofpatch/backend; source ~/cv-venv/bin/activate; uvicorn app.api.main:app --host 0.0.0.0 --port 8000
+```
+
+**Window 2, dashboard:** open a new PowerShell window and run:
+
+```powershell
+cd C:\Users\nuthi\OneDrive\Desktop\proofpatch\frontend; $env:NEXT_PUBLIC_API_URL="http://localhost:8000"; npm run dev
+```
+
+Then open **http://localhost:3000**. Keep both windows open. Change the folder paths if your project is somewhere
+else.
+
+First time? Follow the full setup below.
 
 ### What you need
 
@@ -140,6 +195,16 @@ Open **http://localhost:3000**, paste a GitHub repo URL (for example
 > **Tip:** Free Groq keys have rate limits. Start with a small scan (5 functions). If the log shows
 > `waiting 90s` again and again, you've used up the day's limit, so try again tomorrow.
 
+### Troubleshooting
+
+| Problem | Fix |
+| ------- | --- |
+| `cd : Cannot find path 'C:\mnt\c\...'` or `source is not recognized` | That's a WSL command typed into PowerShell. Type `wsl` first, then run it. |
+| A scan behaves like the old code after you changed the backend | Stop the API (`Ctrl+C`) and start it again. The backend doesn't reload by itself. |
+| The dashboard looks old after an update | Press `Ctrl+Shift+R`. If it still looks old, stop `npm run dev` with `Ctrl+C` and start it again. |
+| A small "Issues" button in the bottom-left corner | That's the Next.js developer tool. It only shows in `npm run dev`, never on the deployed site. |
+| `git push` fails with `File exists` / `.lock` | Another git command was interrupted. Close other git windows and try again. |
+
 ---
 
 ## Command-line usage
@@ -155,6 +220,16 @@ python -m app.cli eval --repos https://github.com/pallets/click --since 2025-06-
 
 # Run the test suite
 pytest -q
+```
+
+### Clean up old scans
+
+Removes every scan with **0 fixed** bugs, and any repo left with no scans. It only lists them first; nothing is
+deleted until you add `--yes`.
+
+```bash
+python scripts/remove_empty_scans.py        # show what would be removed
+python scripts/remove_empty_scans.py --yes  # remove them
 ```
 
 ### How accuracy is measured
