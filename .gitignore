@@ -17,3 +17,4 @@ backend/C/
 !.env.example
 frontend/.env*
 *.tsbuildinfo
+infra/
