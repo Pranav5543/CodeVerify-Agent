@@ -16,7 +16,7 @@ break any of the repo's own tests**.
 
 A 70-second walkthrough on real data: a real GitHub issue is scanned, the bug is proven with a failing test, and the fix is verified.
 
-<video src="https://github.com/Pranav5543/CodeVerify-Agent/raw/main/docs/demo.mp4" controls width="100%"></video>
+<video src="https://raw.githubusercontent.com/Pranav5543/CodeVerify-Agent/main/docs/demo.mp4" controls width="100%"></video>
 
 ---
 
