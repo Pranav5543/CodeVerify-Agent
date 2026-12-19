@@ -12,6 +12,14 @@ break any of the repo's own tests**.
 
 ---
 
+## Demo
+
+A 70-second walkthrough on real data: a real GitHub issue is scanned, the bug is proven with a failing test, and the fix is verified.
+
+https://github.com/Pranav5543/CodeVerify-Agent/blob/main/docs/demo.mp4
+
+---
+
 ## How it works
 
 ```mermaid
