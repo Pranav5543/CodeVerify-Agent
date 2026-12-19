@@ -185,24 +185,12 @@ Open **http://localhost:3000**, paste a GitHub repo or issue link and press **St
 Run these from the `backend` folder with the virtual environment active.
 
 ```bash
-# Scan a repo
-python -m app.cli scan https://github.com/pallets/click --max 5
-
-# Measure accuracy on real bugs that maintainers fixed
-python -m app.cli eval --repos https://github.com/pallets/click --since 2025-06-01 --cases 3
-
 # Remove old scans with 0 fixed bugs (lists them first; add --yes to delete)
 python scripts/remove_empty_scans.py
 
 # Run the test suite
 pytest -q
 ```
-
-### How accuracy is measured
-
-The eval replays **real bug-fix commits** made after a cut-off date, so the model can't have memorised the fix. The
-agent works on the buggy version without seeing the maintainers' tests, and its patch is then graded by those
-hidden tests.
 
 ---
 
@@ -218,8 +206,8 @@ CodeVerify-Agent/
 │   │   ├── sandbox/    # sandboxed test runs and dependency setup
 │   │   ├── llm/        # model router with retries and fallback
 │   │   ├── worker/     # scan pipeline
-│   │   ├── eval/       # accuracy harness on real bugs
-│   │   └── cli.py      # command-line tool
+│   │   ├── eval/       # accuracy harness (not run yet)
+│   │   └── cli.py      # command-line entry point
 │   ├── scripts/        # maintenance scripts
 │   └── tests/
 └── frontend/           # Next.js dashboard
