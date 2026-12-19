@@ -14,9 +14,11 @@ break any of the repo's own tests**.
 
 ## Demo
 
-A 70-second walkthrough on real data: a real GitHub issue is scanned, the bug is proven with a failing test, and the fix is verified.
+A real GitHub issue scanned, proven with a failing test, and fixed. Real data, no staged numbers.
 
-<video src="https://raw.githubusercontent.com/Pranav5543/CodeVerify-Agent/main/docs/demo.mp4" controls width="100%"></video>
+![CodeVerify Agent demo](docs/demo.gif)
+
+[Watch the full 70-second demo](docs/demo.mp4)
 
 ---
 
