@@ -142,22 +142,26 @@ export default function Home() {
       <h2 className="text-2xl font-semibold tracking-tight md:text-[28px]">Results so far</h2>
 
       {stats.data && stats.data.scans > 0 && (
-        <dl className="mt-4 grid grid-cols-2 gap-y-4 border-y border-rule py-4 text-sm sm:grid-cols-4">
+        <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-5 border-y border-rule py-4 text-sm lg:grid-cols-4">
           {[
             { label: "Fixes verified by tests", value: f.fixed ?? 0, cls: "text-pass", hint: "A test failed on the old code, passed 3 of 3 runs with the fix, and none of the repo's own tests broke." },
             { label: "Bugs proven, not yet fixed", value: f.proven ?? 0, cls: (f.proven ?? 0) > 0 ? "text-fail" : "text-ink-faint", hint: "A test fails on the current code, but no fix has passed every check yet." },
             { label: "Functions reviewed", value: stats.data.functions_reviewed, cls: "", hint: "Functions the agent read closely after ranking which ones were most likely to be buggy." },
             { label: "Repositories scanned", value: stats.data.repos, cls: "", hint: "Different GitHub repositories with at least one finished scan." },
           ].map((it, i) => (
-            <div key={it.label} className="stat-in group relative w-fit" style={{ animationDelay: `${300 + i * 70}ms` }} tabIndex={0}>
-              <dt className="inline-flex cursor-help items-center gap-1.5 text-ink-soft">{it.label}
-                <svg viewBox="0 0 16 16" width="13" height="13" className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" aria-hidden>
+            <div key={it.label} className="stat-in group relative flex min-w-0 flex-col hover:z-30 focus-within:z-30" style={{ animationDelay: `${300 + i * 70}ms` }} tabIndex={0}>
+              <dt className="cursor-help text-ink-soft">
+                {it.label.split(" ").slice(0, -1).join(" ")}{" "}
+                <span className="whitespace-nowrap">{it.label.split(" ").at(-1)}{"\u00a0"}
+                <svg viewBox="0 0 16 16" width="13" height="13" className="inline-block shrink-0 align-[-2px] text-ink-faint transition-colors group-hover:text-ink" aria-hidden>
                   <circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" strokeWidth="1.3" />
                   <circle cx="8" cy="5.1" r="0.95" fill="currentColor" />
                   <path d="M8 7.4v4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                </svg></dt>
-              <div role="tooltip" className={`stat-tip pointer-events-none absolute top-full z-20 mt-2 w-[min(16rem,80vw)] ${i % 2 ? "right-0 sm:right-auto sm:left-0" : "left-0"} rounded-lg border border-rule bg-white px-3 py-2 text-[12.5px] leading-snug text-ink-soft shadow-[0_12px_30px_-12px_rgb(27_36_48/0.3)]`}>{it.hint}</div>
-              <Odometer value={it.value} className={it.cls} />
+                </svg>
+                </span>
+              </dt>
+              <div role="tooltip" className={`stat-tip pointer-events-none absolute top-full z-20 mt-2 w-[min(19rem,86vw)] ${i === 3 ? "right-0" : i === 1 ? "right-0 lg:right-auto lg:left-0" : "left-0"} rounded-lg border border-rule bg-white px-3 py-2 text-ink-soft shadow-[0_12px_30px_-12px_rgb(27_36_48/0.3)]`} style={{ fontSize: "8px", lineHeight: 1.5 }}>{it.hint}</div>
+              <Odometer value={it.value} className={`mt-auto pt-1 ${it.cls}`} />
             </div>
           ))}
         </dl>
@@ -219,7 +223,7 @@ function ScanRow({ s, i, seen, open, flash, pulse, onToggle }: { s: ScanSummary;
       <tr ref={tr} onClick={onToggle} aria-expanded={open}
           className={`row-in scan-row group cursor-pointer border-t border-rule ${open ? "is-open" : ""} ${flash ? "row-flash" : ""}`}
           style={{ animationDelay: `${Math.min(i, 10) * 45 + 350}ms` }}>
-        <td className="py-2.5 pr-4 pl-3">
+        <td className="py-2.5 pr-4 pl-3 whitespace-nowrap">
           {(fixed > 0 || proven > 0) && (
             <span className={`fp-mark mr-2.5 ${seen ? "is-on" : ""}`} style={{ ["--d" as string]: `${Math.min(i, 12) * 60 + 300}ms` } as React.CSSProperties}
                   title={fixed > 0 ? "A test failed on the old code, then passed with the fix" : "A test fails on the current code; not fixed yet"} aria-hidden>

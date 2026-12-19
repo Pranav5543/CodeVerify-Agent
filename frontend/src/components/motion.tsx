@@ -235,13 +235,16 @@ export function Odometer({ value, className = "" }: { value: number; className?:
     const id = window.setTimeout(() => setShown(value), reduced ? 0 : 60);
     return () => clearTimeout(id);
   }, [value, reduced, seen]);
-  const digits = String(shown).split("");
+  // every digit spins a full turn on its way to the value, so 0 and 10 animate as clearly as 5
+  const target = String(value).split("");
+  const rolled = seen || reduced ? String(shown).padStart(target.length, "0").split("") : target.map(() => "0");
+  const spun = shown === value && (seen || reduced);
   return (
     <dd ref={ref} className={`flex h-8 overflow-hidden text-2xl leading-8 font-semibold tabular-nums ${className}`} aria-label={String(value)}>
-      {digits.map((d, i) => (
-        <span key={digits.length - i} aria-hidden className="block transition-transform duration-[1100ms] ease-[cubic-bezier(.2,.8,.2,1)]"
-              style={{ transform: `translateY(${-Number(d) * 2}rem)` }}>
-          {Array.from({ length: 10 }, (_, n) => <span key={n} className="block h-8">{n}</span>)}
+      {rolled.map((d, i) => (
+        <span key={rolled.length - i} aria-hidden className="block transition-transform duration-[1300ms] ease-[cubic-bezier(.2,.8,.2,1)]"
+              style={{ transform: `translateY(${-(Number(d) + (spun && !reduced ? 10 : 0)) * 2}rem)`, transitionDelay: `${(rolled.length - 1 - i) * 90}ms` }}>
+          {Array.from({ length: 20 }, (_, n) => <span key={n} className="block h-8">{n % 10}</span>)}
         </span>
       ))}
     </dd>
